@@ -1463,8 +1463,15 @@ export class RedisStorage implements IStorage {
       };
     }
 
-    const ride = await this.getRide(rideId);
-    return ride ? { status: 'accepted', ride } : { status: 'not_available' };
+    // The acceptance script is the atomic source of truth for dispatch, but
+    // Postgres is preferred by getRide() when durable storage is enabled. Read
+    // the just-accepted Redis value and mirror it before returning so the
+    // caller cannot receive a stale ride without driverId.
+    const acceptedRideData = await this.redis.hget('rideflow:rides', rideId);
+    if (!acceptedRideData) return { status: 'not_available' };
+    const ride = JSON.parse(acceptedRideData) as Ride;
+    await this.durableSet('rides', rideId, ride);
+    return { status: 'accepted', ride };
   }
 
   async releaseScheduledRide(

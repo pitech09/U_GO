@@ -39,6 +39,16 @@ function publicUser(user: any) {
   return safe;
 }
 
+function publicRiderDriver(user: any) {
+  return {
+    id: user.id,
+    fullName: user.fullName,
+    rating: user.rating,
+    currentLocation: user.currentLocation,
+    vehicleInfo: user.vehicleInfo,
+  };
+}
+
 const GEOAPIFY_TIMEOUT_MS = 8_000;
 
 async function fetchGeoapify(url: string): Promise<globalThis.Response> {
@@ -166,6 +176,11 @@ async function estimateGeoapifyTravelSeconds(
 }
 
 export async function registerRoutes(app: Express, routeStorage: IStorage = storage): Promise<Server> {
+  const riderRidePayload = async (ride: any) => {
+    if (!ride?.driverId) return ride;
+    const driver = await routeStorage.getUser(ride.driverId);
+    return driver ? { ...ride, driverInfo: publicRiderDriver(driver) } : ride;
+  };
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const details = routeStorage.healthDetails
@@ -872,10 +887,11 @@ export async function registerRoutes(app: Express, routeStorage: IStorage = stor
   app.get("/api/rides/rider/:riderId", async (req: Request, res: Response) => {
     if (res.locals.auth && authenticatedUserId(res) !== getRouteParam(req.params.riderId)) return res.status(403).json({ message: "Access denied" });
     const rides = await routeStorage.getRidesByRider(getRouteParam(req.params.riderId));
-    const sanitized = rides.map(r => {
-      if (r.review) return { ...r, review: { rating: r.review.rating, createdAt: r.review.createdAt } };
-      return r;
-    });
+    const sanitized = await Promise.all(rides.map(async r => {
+      const payload = await riderRidePayload(r);
+      if (payload.review) return { ...payload, review: { rating: payload.review.rating, createdAt: payload.review.createdAt } };
+      return payload;
+    }));
     return res.json(sanitized);
   });
 
@@ -1050,7 +1066,7 @@ export async function registerRoutes(app: Express, routeStorage: IStorage = stor
     if (res.locals.auth && (res.locals.auth.role !== 'rider' || authenticatedUserId(res) !== getRouteParam(req.params.riderId))) return res.status(403).json({ message: "Access denied" });
     const rides = await routeStorage.getRidesByRider(getRouteParam(req.params.riderId));
     const active = rides.find(r => !['completed', 'cancelled', 'scheduled'].includes(r.status));
-    if (active) return res.json(active);
+    if (active) return res.json(await riderRidePayload(active));
 
       const recentCompleted = rides
       .filter(r => r.status === 'completed' && r.completedAt && !r.review)
@@ -1058,7 +1074,7 @@ export async function registerRoutes(app: Express, routeStorage: IStorage = stor
     if (recentCompleted) {
       const completedAgo = Date.now() - new Date(recentCompleted.completedAt!).getTime();
       if (completedAgo < 60000) {
-        return res.json(recentCompleted);
+        return res.json(await riderRidePayload(recentCompleted));
       }
     }
 
@@ -1071,7 +1087,7 @@ export async function registerRoutes(app: Express, routeStorage: IStorage = stor
     if (res.locals.auth && !isAdmin(res) && ride.riderId !== authenticatedUserId(res) && ride.driverId !== authenticatedUserId(res)) {
       return res.status(403).json({ message: "Access denied" });
     }
-    return res.json(ride);
+    return res.json(res.locals.auth?.role === 'rider' ? await riderRidePayload(ride) : ride);
   });
 
   app.put("/api/rides/:id/reject", async (req: Request, res: Response) => {
@@ -1470,14 +1486,14 @@ export async function registerRoutes(app: Express, routeStorage: IStorage = stor
   });
 
   app.get("/api/admin/kyc", async (_req: Request, res: Response) => {
-    const drivers = (await routeStorage.getAllUsers()).filter(user => user.role === 'driver' && user.kyc?.status && user.kyc.status !== 'not_submitted');
+    const drivers = (await routeStorage.getAllUsers()).filter(user => user.role === 'driver');
     return res.json(drivers.map(({ password: _, ...driver }) => ({
       id: driver.id,
       fullName: driver.fullName,
       phone: driver.phone,
       vehicleInfo: driver.vehicleInfo,
       vehiclePhotos: driver.vehiclePhotos ?? [],
-      kyc: driver.kyc,
+      kyc: driver.kyc ?? { status: 'not_submitted' },
     })));
   });
 

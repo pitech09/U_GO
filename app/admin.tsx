@@ -761,11 +761,17 @@ function FinanceTab({ users, wallets, settlements, updateSettlement, actionLoadi
 
 function KycTab({ records, reviewKyc, actionLoading }: { records: KycRecord[]; reviewKyc: (id: string, status: 'approved' | 'rejected') => void; actionLoading: string | null }) {
   if (!records.length) return <View style={styles.emptyState}><Ionicons name="shield-checkmark-outline" size={36} color={Colors.textLight} /><Text style={styles.emptyText}>No KYC submissions yet</Text></View>;
+  const pending = records.filter(record => record.kyc.status === 'pending').length;
+  const approved = records.filter(record => record.kyc.status === 'approved').length;
   return <>
     <Text style={styles.sectionTitle}>Driver verification ({records.length})</Text>
+    <Text style={styles.userMeta}>{pending} pending · {approved} approved · Approved records remain available for audit.</Text>
     {records.map(record => <View key={record.id} style={styles.kycCard}>
       <View style={styles.userHeader}><View><Text style={styles.userName}>{record.fullName}</Text><Text style={styles.userPhone}>{record.phone}</Text></View><Text style={styles.userRole}>{record.kyc.status}</Text></View>
       {record.vehicleInfo && <Text style={styles.userMeta}>{record.vehicleInfo.year} {record.vehicleInfo.make} {record.vehicleInfo.model} · {record.vehicleInfo.plate}</Text>}
+      {record.kyc.idDocumentType && <Text style={styles.userMeta}>Document: {record.kyc.idDocumentType.replace('_', ' ')}</Text>}
+      {record.kyc.reviewedAt && <Text style={styles.userMeta}>Reviewed: {new Date(record.kyc.reviewedAt).toLocaleString()}</Text>}
+      {record.kyc.rejectionReason && <Text style={styles.userMeta}>Reason: {record.kyc.rejectionReason}</Text>}
       <View style={styles.kycImages}>
         {(record.vehiclePhotos ?? []).map((photo, index) => <Image key={`car-${index}`} source={{ uri: photo }} style={styles.kycImage} />)}
         {record.kyc.idDocumentImage && <Image source={{ uri: record.kyc.idDocumentImage }} style={styles.kycImage} />}

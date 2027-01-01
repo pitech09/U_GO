@@ -225,6 +225,7 @@ export default function RiderScreen() {
       const data = await res.json();
       if (data && data.id) {
         setActiveRide(data);
+        setDriverInfo(data.driverInfo ?? null);
         if (data.status === 'requested' || data.status === 'scheduled') setPhase('waiting');
         else if (data.status === 'accepted' || data.status === 'arriving') {
           setPhase('matched');
@@ -1282,6 +1283,9 @@ export default function RiderScreen() {
                 </View>
                 {driverInfo.vehicleInfo && (
                   <Text style={styles.driverPlate}>{driverInfo.vehicleInfo.plate}</Text>
+                )}
+                {!driverInfo.vehicleInfo && (
+                  <Text style={styles.driverVehicle}>Vehicle details unavailable</Text>
                 )}
               </View>
             </View>
