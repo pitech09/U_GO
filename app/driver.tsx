@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  View, Text, Pressable, StyleSheet, Platform,
-  ActivityIndicator, Dimensions, ScrollView, Linking,
+  View, Text, Pressable, StyleSheet, Platform, Modal,
+  ActivityIndicator, Dimensions, ScrollView, Linking, TextInput, LayoutAnimation,
 } from 'react-native';
 import { router } from 'expo-router';
 import MapView, {
@@ -28,6 +28,10 @@ const { width } = Dimensions.get('window');
 const LATITUDE_DELTA = 0.015;
 const LONGITUDE_DELTA = LATITUDE_DELTA * (width / Dimensions.get('window').height);
 
+// Waiting bottom sheet heights (collapsed / expanded).
+const WAITING_SHEET_COLLAPSED_HEIGHT = 104;
+const WAITING_SHEET_EXPANDED_HEIGHT = 340;
+
 type DriverPhase = 'dashboard' | 'online' | 'ride_request' | 'navigating' | 'arrived' | 'in_ride';
 
 export default function DriverScreen() {
@@ -51,6 +55,18 @@ export default function DriverScreen() {
   const [earnings, setEarnings] = useState({ today: 0, total: user?.totalEarnings || 0, rides: user?.totalRides || 0 });
   const [rideHistory, setRideHistory] = useState<Ride[]>([]);
   const [loading, setLoading] = useState(false);
+  const [togglingOnline, setTogglingOnline] = useState(false);
+  const [vehicleEditOpen, setVehicleEditOpen] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
+  const [vehicleForm, setVehicleForm] = useState({
+    make: '',
+    model: '',
+    year: '',
+    color: '',
+    plate: '',
+    seatingCapacity: '',
+  });
+  const [waitingExpanded, setWaitingExpanded] = useState(false);
   const { showAlert, showActionSheet, modalProps } = useAppModal();
 
   const topInset = Platform.OS === 'web' ? 67 : insets.top;
@@ -150,12 +166,13 @@ export default function DriverScreen() {
           () => {
             // Keep web testing and Lesotho deployments inside the dispatch
             // area when browser geolocation is unavailable.
-            setLocation({ lat: -29.315, lng: 27.486 });
+            setLocation({ lat: -28.8866, lng: 27.89915 });
+
             setPermissionStatus('granted');
           }
         );
       } catch {
-        setLocation({ lat: -29.315, lng: 27.486 });
+        setLocation({ lat: -28.8866, lng: 27.89915 });
         setPermissionStatus('granted');
       }
       return;
@@ -177,8 +194,13 @@ export default function DriverScreen() {
   };
 
   const toggleOnline = async () => {
-    if (!user?.id) return;
+    if (!user?.id || togglingOnline) return;
     const newState = !isOnline;
+    if (!newState && activeRidesRef.current.length > 0) {
+      showAlert('Active trip', 'Complete your active trip before going offline.');
+      return;
+    }
+    setTogglingOnline(true);
     try {
       if (newState && location) {
         await apiRequest('PUT', `/api/user/${user.id}/location`, location);
@@ -198,7 +220,43 @@ export default function DriverScreen() {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     } catch (e: any) {
       showAlert('Error', 'Could not update status');
+    } finally {
+      setTogglingOnline(false);
     }
+  };
+
+  const saveVehicle = async () => {
+    if (!user?.id) return;
+    setEditSaving(true);
+    try {
+      const res = await apiRequest('PUT', `/api/user/${user.id}/vehicle`, {
+        vehicleInfo: {
+          make: vehicleForm.make.trim(), model: vehicleForm.model.trim(),
+          year: vehicleForm.year.trim(), color: vehicleForm.color.trim(),
+          plate: vehicleForm.plate.trim().toUpperCase(),
+          seatingCapacity: Number(vehicleForm.seatingCapacity),
+        },
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(payload.message || 'Could not save vehicle details.');
+      await refreshUser();
+      setVehicleEditOpen(false);
+      showAlert('Vehicle saved', 'Your vehicle details have been updated.');
+    } catch (error: any) {
+      showAlert('Vehicle update failed', error.message || 'Could not save vehicle details.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const openVehicleEditor = () => {
+    const vehicle = user?.vehicleInfo;
+    setVehicleForm({
+      make: vehicle?.make || '', model: vehicle?.model || '', year: vehicle?.year || '',
+      color: vehicle?.color || '', plate: vehicle?.plate || '',
+      seatingCapacity: vehicle?.seatingCapacity?.toString() || '',
+    });
+    setVehicleEditOpen(true);
   };
 
   const fetchPendingRides = async () => {
@@ -457,6 +515,9 @@ export default function DriverScreen() {
   }
 
   if (phase === 'dashboard' && !isOnline) {
+    const hasRating = rideHistory.some(ride => Boolean(ride.review?.rating));
+    const kycStatus = user?.kyc?.status ?? 'not_submitted';
+    const kycLabel = kycStatus === 'not_submitted' ? 'Not submitted' : kycStatus === 'pending' ? 'Pending review' : kycStatus === 'approved' ? 'Approved' : 'Rejected';
     return (
       <View style={[styles.dashContainer, { paddingTop: topInset }]}>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: bottomInset + 24 }}>
@@ -498,16 +559,16 @@ export default function DriverScreen() {
             <View style={styles.earningsRow}>
               <View style={styles.earningsStat}>
                 <Text style={styles.earningsStatValue}>M{earnings.total.toFixed(2)}</Text>
-                <Text style={styles.earningsStatLabel}>Total</Text>
+                <Text style={styles.earningsStatLabel}>Total Earnings</Text>
               </View>
               <View style={styles.earningsDivider} />
               <View style={styles.earningsStat}>
                 <Text style={styles.earningsStatValue}>{earnings.rides}</Text>
-                <Text style={styles.earningsStatLabel}>Rides</Text>
+                <Text style={styles.earningsStatLabel}>Completed Rides</Text>
               </View>
               <View style={styles.earningsDivider} />
               <View style={styles.earningsStat}>
-                <Text style={styles.earningsStatValue}>{(user?.rating || 5.0).toFixed(1)}</Text>
+                <Text style={styles.earningsStatValue}>{hasRating && user?.rating != null ? user.rating.toFixed(1) : 'Not rated'}</Text>
                 <Text style={styles.earningsStatLabel}>Rating</Text>
               </View>
             </View>
@@ -516,13 +577,14 @@ export default function DriverScreen() {
           <Pressable
             style={({ pressed }) => [styles.goOnlineBtn, pressed && styles.btnPressed]}
             onPress={toggleOnline}
+            disabled={togglingOnline}
           >
-            <Ionicons name="power" size={24} color={Colors.secondary} />
-            <Text style={styles.goOnlineBtnText}>Go Online</Text>
+            {togglingOnline ? <ActivityIndicator color={Colors.secondary} /> : <Ionicons name="power" size={24} color={Colors.secondary} />}
+            <Text style={styles.goOnlineBtnText}>{togglingOnline ? 'Updating...' : 'Go Online'}</Text>
           </Pressable>
 
           {user?.vehicleInfo && (
-            <View style={styles.vehicleCard}>
+            <Pressable style={styles.vehicleCard} onPress={openVehicleEditor} accessibilityRole="button">
               <Ionicons name="car" size={24} color={Colors.primary} />
               <View style={styles.vehicleInfo}>
                 <Text style={styles.vehicleTitle}>
@@ -531,18 +593,30 @@ export default function DriverScreen() {
                 <Text style={styles.vehicleSub}>
                   {user.vehicleInfo.color} | {user.vehicleInfo.plate}
                 </Text>
+                <Text style={styles.vehicleMeta}>Seats: {user.vehicleInfo.seatingCapacity ?? 'Not specified'} · Tap to edit</Text>
               </View>
-            </View>
+              <Ionicons name="chevron-forward" size={20} color={Colors.textLight} />
+            </Pressable>
           )}
 
           <Pressable style={styles.verificationButton} onPress={() => router.push('/driver-verification' as never)}>
-            <Ionicons name="shield-checkmark-outline" size={20} color={Colors.primary} />
+            <View style={[styles.verificationIcon, { backgroundColor: kycStatus === 'approved' ? 'rgba(34,197,94,0.16)' : kycStatus === 'rejected' ? 'rgba(239,68,68,0.16)' : 'rgba(244,163,64,0.16)' }]}>
+              <Ionicons name={kycStatus === 'approved' ? 'checkmark-circle' : kycStatus === 'rejected' ? 'alert-circle' : 'shield-checkmark-outline'} size={20} color={kycStatus === 'approved' ? Colors.success : kycStatus === 'rejected' ? Colors.error : Colors.warning} />
+            </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.verificationTitle}>Vehicle & KYC verification</Text>
-              <Text style={styles.verificationSub}>Upload car photos and personal documents</Text>
+              <Text style={styles.verificationSub}>{kycLabel}{kycStatus === 'rejected' && user?.kyc?.rejectionReason ? ` · ${user.kyc.rejectionReason}` : ''}</Text>
             </View>
             <Ionicons name="chevron-forward" size={20} color={Colors.textLight} />
           </Pressable>
+
+          {earnings.rides === 0 && (
+            <View style={styles.emptyState}>
+              <Ionicons name="sparkles-outline" size={24} color={Colors.primary} />
+              <Text style={styles.emptyTitle}>Your first ride is waiting</Text>
+              <Text style={styles.emptyText}>Completed rides and earnings will appear here after your first trip.</Text>
+            </View>
+          )}
 
           {rideHistory.filter(ride => ride.scheduledAt && !['completed', 'cancelled', 'no_drivers_available'].includes(ride.status)).length > 0 && (
             <View style={styles.scheduledDriverSection}>
@@ -613,6 +687,17 @@ export default function DriverScreen() {
           </View>
         </ScrollView>
         <AppModal {...modalProps} />
+        <Modal visible={vehicleEditOpen} transparent animationType="slide" onRequestClose={() => setVehicleEditOpen(false)}>
+          <View style={styles.modalBackdrop}>
+            <View style={styles.vehicleModal}>
+              <View style={styles.modalHeader}><Text style={styles.modalTitle}>Vehicle details</Text><Pressable onPress={() => setVehicleEditOpen(false)}><Ionicons name="close" size={24} color={Colors.textLight} /></Pressable></View>
+              {(['make', 'model', 'year', 'color', 'plate', 'seatingCapacity'] as const).map(field => (
+                <TextInput key={field} value={vehicleForm[field]} onChangeText={value => setVehicleForm(prev => ({ ...prev, [field]: value }))} placeholder={field === 'seatingCapacity' ? 'Passenger seats' : field[0].toUpperCase() + field.slice(1)} placeholderTextColor={Colors.textLight} keyboardType={field === 'year' || field === 'seatingCapacity' ? 'numeric' : 'default'} autoCapitalize={field === 'plate' ? 'characters' : 'words'} style={styles.vehicleInput} />
+              ))}
+              <Pressable style={styles.saveVehicleButton} onPress={saveVehicle} disabled={editSaving}>{editSaving ? <ActivityIndicator color={Colors.secondary} /> : <Text style={styles.goOnlineBtnText}>Save vehicle</Text>}</Pressable>
+            </View>
+          </View>
+        </Modal>
       </View>
     );
   }
@@ -704,14 +789,25 @@ export default function DriverScreen() {
         </View>
       )}
 
+      {location && (
+        <Pressable
+          style={[styles.recenterButton, { top: topInset + 116 }]}
+          accessibilityLabel="Recenter map on my location"
+          onPress={() => mapRef.current?.animateToRegion({ latitude: location.lat, longitude: location.lng, latitudeDelta: LATITUDE_DELTA, longitudeDelta: LONGITUDE_DELTA }, 350)}
+        >
+          <Ionicons name="locate" size={21} color={Colors.secondary} />
+        </Pressable>
+      )}
+
       <View style={[styles.topBar, { top: topInset + 8 }]}>
         <Pressable
           style={[styles.onlineToggle, !isOnline && styles.offlineToggle]}
           onPress={toggleOnline}
+          disabled={togglingOnline}
         >
-          <View style={[styles.onlineDot, !isOnline && styles.offlineDot]} />
+          {togglingOnline ? <ActivityIndicator size="small" color={Colors.secondary} /> : <View style={[styles.onlineDot, !isOnline && styles.offlineDot]} />}
           <Text style={[styles.onlineText, !isOnline && styles.offlineText]}>
-            {isOnline ? 'Online' : 'Offline'}
+            {togglingOnline ? 'Updating...' : isOnline ? 'Online · Go Offline' : 'Offline · Go Online'}
           </Text>
         </Pressable>
 
@@ -848,12 +944,20 @@ export default function DriverScreen() {
       )}
 
       {phase === 'online' && pendingRides.length === 0 && (
-        <Animated.View entering={SlideInDown.duration(400)} style={[styles.bottomCard, { paddingBottom: bottomInset + 16 }]}>
+        <Animated.View
+          entering={SlideInDown.duration(400)}
+          style={[styles.bottomCard, styles.waitingSheet, { paddingBottom: bottomInset + 12, height: waitingExpanded ? WAITING_SHEET_EXPANDED_HEIGHT : WAITING_SHEET_COLLAPSED_HEIGHT }]}
+        >
           <View style={styles.cardHandle} />
-          <View style={styles.waitingContent}>
-            <ActivityIndicator size="small" color={Colors.primary} />
-            <Text style={styles.waitingText}>Waiting for ride requests...</Text>
-          </View>
+          <Pressable style={styles.waitingContent} onPress={() => {
+            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+            setWaitingExpanded(current => !current);
+          }} accessibilityRole="button" accessibilityLabel="Expand ride request search status">
+            <View style={styles.waitingStatusIcon}><ActivityIndicator size="small" color={Colors.primary} /></View>
+            <View style={{ flex: 1 }}><Text style={styles.waitingText}>You&apos;re online</Text><Text style={styles.waitingSubtext}>Searching nearby for ride requests</Text></View>
+            <Ionicons name={waitingExpanded ? 'chevron-down' : 'chevron-up'} size={20} color={Colors.textLight} />
+          </Pressable>
+          {waitingExpanded && <View style={styles.waitingExpanded}><Text style={styles.waitingExpandedText}>Your availability is active. New requests will appear here when dispatch sends one.</Text><Pressable style={styles.waitingManageButton} onPress={() => router.replace('/driver-offers')}><Text style={styles.waitingManageText}>View requests</Text><Ionicons name="arrow-forward" size={16} color={Colors.primary} /></Pressable></View>}
         </Animated.View>
       )}
 
@@ -1077,7 +1181,7 @@ const styles = StyleSheet.create({
     fontSize: 18, fontFamily: 'Inter_700Bold', color: Colors.textWhite,
   },
   earningsStatLabel: {
-    fontSize: 12, fontFamily: 'Inter_400Regular', color: Colors.textLight, marginTop: 2,
+    fontSize: 11, fontFamily: 'Inter_400Regular', color: Colors.textLight, marginTop: 2, textAlign: 'center',
   },
   earningsDivider: {
     width: 1, height: 30, backgroundColor: 'rgba(255,255,255,0.1)',
@@ -1100,12 +1204,23 @@ const styles = StyleSheet.create({
   vehicleSub: {
     fontSize: 13, fontFamily: 'Inter_400Regular', color: Colors.textLight, marginTop: 2,
   },
+  vehicleMeta: { fontSize: 11, color: Colors.primary, marginTop: 5, fontFamily: 'Inter_500Medium' },
   verificationButton: {
     flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: 'rgba(54, 214, 197, 0.08)',
     borderRadius: 16, padding: 15, marginBottom: 20, borderWidth: 1, borderColor: 'rgba(54, 214, 197, 0.18)',
   },
   verificationTitle: { color: Colors.textWhite, fontFamily: 'Inter_600SemiBold', fontSize: 14 },
   verificationSub: { color: Colors.textLight, fontSize: 12, marginTop: 3 },
+  verificationIcon: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  emptyState: { alignItems: 'center', backgroundColor: 'rgba(54, 214, 197, 0.06)', borderRadius: 16, padding: 18, marginBottom: 20, borderWidth: 1, borderColor: 'rgba(54, 214, 197, 0.14)' },
+  emptyTitle: { color: Colors.textWhite, fontFamily: 'Inter_600SemiBold', fontSize: 15, marginTop: 8 },
+  emptyText: { color: Colors.textLight, fontSize: 12, textAlign: 'center', lineHeight: 18, marginTop: 4 },
+  modalBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.5)' },
+  vehicleModal: { backgroundColor: Colors.surface, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, paddingBottom: 32 },
+  modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
+  modalTitle: { color: Colors.text, fontSize: 20, fontFamily: 'Inter_700Bold' },
+  vehicleInput: { minHeight: 48, borderWidth: 1, borderColor: Colors.border, borderRadius: 12, paddingHorizontal: 14, color: Colors.text, marginTop: 9, fontFamily: 'Inter_400Regular' },
+  saveVehicleButton: { minHeight: 50, alignItems: 'center', justifyContent: 'center', backgroundColor: Colors.primary, borderRadius: 13, marginTop: 14 },
   scheduledDriverSection: { backgroundColor: 'rgba(54, 214, 197, 0.08)', borderRadius: 16, padding: 14, marginBottom: 20, gap: 8 },
   scheduledDriverHeader: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   scheduledDriverTitle: { color: Colors.textWhite, fontFamily: 'Inter_600SemiBold', fontSize: 14 },
@@ -1165,6 +1280,7 @@ const styles = StyleSheet.create({
   topBar: {
     position: 'absolute', left: 16, right: 16, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', zIndex: 10,
   },
+  recenterButton: { position: 'absolute', right: 16, width: 44, height: 44, borderRadius: 22, backgroundColor: Colors.mapOverlay, alignItems: 'center', justifyContent: 'center', zIndex: 11, elevation: 4, shadowColor: '#000', shadowOpacity: 0.12, shadowRadius: 6, shadowOffset: { width: 0, height: 2 } },
   driverTabs: {
     position: 'absolute', left: 12, right: 12, zIndex: 10,
   },
@@ -1282,11 +1398,18 @@ const styles = StyleSheet.create({
     fontSize: 16, fontFamily: 'Inter_600SemiBold', color: Colors.secondary,
   },
   waitingContent: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 12, paddingVertical: 16,
+    flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8, minHeight: 56,
   },
   waitingText: {
-    fontSize: 15, fontFamily: 'Inter_500Medium', color: Colors.textLight,
+    fontSize: 15, fontFamily: 'Inter_700Bold', color: Colors.text,
   },
+  waitingSubtext: { fontSize: 12, color: Colors.textLight, marginTop: 2 },
+  waitingStatusIcon: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(54,214,197,0.14)' },
+  waitingSheet: { overflow: 'hidden' },
+  waitingExpanded: { borderTopWidth: 1, borderTopColor: Colors.border, paddingTop: 14, gap: 12 },
+  waitingExpandedText: { color: Colors.textLight, fontSize: 13, lineHeight: 19 },
+  waitingManageButton: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'flex-start', paddingVertical: 8 },
+  waitingManageText: { color: Colors.primaryDark, fontFamily: 'Inter_700Bold', fontSize: 13 },
   rideStatusHeader: {
     flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 8,
   },

@@ -163,12 +163,12 @@ export default function RiderScreen() {
             setPermissionStatus('granted');
           },
           () => {
-            setLocation({ lat: 37.7749, lng: -122.4194 });
+            setLocation({ lat: -28.8866, lng: 27.89915 });
             setPermissionStatus('granted');
           }
         );
       } catch {
-        setLocation({ lat: 37.7749, lng: -122.4194 });
+        setLocation({ lat: -28.8866, lng: 27.89915 });
         setPermissionStatus('granted');
       }
       return;

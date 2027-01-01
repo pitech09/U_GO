@@ -1,7 +1,8 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useWindowDimensions } from 'react-native';
 import Colors from '@/constants/colors';
 
 type DriverTab = 'home' | 'requests' | 'scheduled' | 'active' | 'history';
@@ -19,9 +20,23 @@ const tabs: Array<{
   { key: 'history', label: 'History', icon: 'time-outline', route: '/driver-history' },
 ];
 
+// Minimum touch target size in line with accessibility guidelines.
+const TOUCH_TARGET = 48;
+
+// Smaller screens cannot fit five icon+label tabs side by side without
+// wrapping or overlapping, so the bar scrolls horizontally. Labels always
+// stay on a single line and are never truncated.
 export default function DriverTabBar({ active }: { active: DriverTab }) {
+  const { width } = useWindowDimensions();
+  const isCompact = width < 375;
+
   return (
-    <View style={styles.bar}>
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={styles.bar}
+      style={{ backgroundColor: Colors.surface }}
+    >
       {tabs.map(tab => {
         const selected = tab.key === active;
         return (
@@ -29,56 +44,84 @@ export default function DriverTabBar({ active }: { active: DriverTab }) {
             key={tab.key}
             accessibilityRole="tab"
             accessibilityState={{ selected }}
+            accessibilityLabel={tab.label}
             style={[styles.tab, selected && styles.selectedTab]}
+            hitSlop={10}
             onPress={() => router.replace(tab.route)}
           >
-            <Ionicons
-              name={tab.icon}
-              size={18}
-              color={selected ? Colors.secondary : Colors.textLight}
-            />
-            <Text style={[styles.label, selected && styles.selectedLabel]}>
+            <View style={styles.iconWrap}>
+              <Ionicons
+                name={tab.icon}
+                size={isCompact ? 19 : 20}
+                color={selected ? Colors.secondary : Colors.textLight}
+              />
+            </View>
+            <Text
+              style={[
+                styles.label,
+                isCompact && styles.compactLabel,
+                selected && styles.selectedLabel,
+              ]}
+              numberOfLines={1}
+            >
               {tab.label}
             </Text>
           </Pressable>
         );
       })}
-    </View>
+      {/* Extra trailing space so the last tab can scroll to the centre of the screen. */}
+      <View style={{ width: width / 2 }} />
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   bar: {
     flexDirection: 'row',
-    gap: 6,
-    padding: 6,
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    alignItems: 'center',
     backgroundColor: Colors.surface,
-    borderRadius: 16,
+    borderRadius: 14,
     borderWidth: 1,
     borderColor: Colors.border,
     shadowColor: '#000',
-    shadowOpacity: 0.12,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 4,
+    shadowOpacity: 0.1,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 3,
   },
   tab: {
-    flex: 1,
-    minHeight: 42,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    paddingHorizontal: 8,
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 9,
+    minHeight: TOUCH_TARGET,
+    minWidth: TOUCH_TARGET,
     borderRadius: 11,
+    backgroundColor: 'transparent',
   },
   selectedTab: {
     backgroundColor: Colors.primary,
+  },
+  iconWrap: {
+    // Guarantees a square touch area around the icon even on dense screens.
+    width: 26,
+    height: 26,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   label: {
     fontSize: 11,
     fontFamily: 'Inter_600SemiBold',
     color: Colors.textLight,
+    maxWidth: '100%',
+  },
+  compactLabel: {
+    fontSize: 10,
   },
   selectedLabel: {
     color: Colors.secondary,
