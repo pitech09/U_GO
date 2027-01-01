@@ -278,7 +278,12 @@ function setupErrorHandler(app: express.Application) {
 
   attachRealtime(server, (userId) => storage.getUser(userId));
 
-  startDispatchScheduler(storage);
+  const storageHealth = storage.healthDetails ? await storage.healthDetails() : { redis: true, postgres: false };
+  if (storageHealth.redis) {
+    startDispatchScheduler(storage);
+  } else {
+    console.warn('[Dispatch] Redis is unavailable; dispatch scheduler is paused while durable Postgres API access remains available.');
+  }
 
   // Expo Router web fallback: serve the frontend for browser routes.
   app.get("/{*splat}", (req: Request, res: Response, next: NextFunction) => {

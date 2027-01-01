@@ -374,6 +374,7 @@ export function startDispatchScheduler(storage: IStorage): () => void {
 
   const tick = async () => {
     if (running) return;
+    if (storage.isRealtimeAvailable && !storage.isRealtimeAvailable()) return;
     running = true;
 
   try {

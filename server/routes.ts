@@ -168,10 +168,14 @@ async function estimateGeoapifyTravelSeconds(
 export async function registerRoutes(app: Express, routeStorage: IStorage = storage): Promise<Server> {
 
   app.get('/api/health', async (_req: Request, res: Response) => {
-    const redisHealthy = await routeStorage.healthCheck();
-    return res.status(redisHealthy ? 200 : 503).json({
-      status: redisHealthy ? 'ok' : 'degraded',
-      redis: redisHealthy ? 'ok' : 'unavailable',
+    const details = routeStorage.healthDetails
+      ? await routeStorage.healthDetails()
+      : { redis: await routeStorage.healthCheck(), postgres: false };
+    const durableHealthy = details.redis || details.postgres;
+    return res.status(durableHealthy ? 200 : 503).json({
+      status: details.redis && details.postgres ? 'ok' : durableHealthy ? 'degraded' : 'unavailable',
+      redis: details.redis ? 'ok' : 'unavailable',
+      postgres: details.postgres ? 'ok' : 'unavailable',
       timestamp: new Date().toISOString(),
     });
   });

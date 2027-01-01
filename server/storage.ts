@@ -4,6 +4,7 @@ import { calculateFareBreakdown } from "../shared/fare";
 import Redis from "ioredis";
 import type { User, Ride, WebhookEvent, UserRole, PlatformConfig, RideType, ParcelDetails, DriverSettlement, DriverWalletSummary, LedgerTransaction, PaymentMethod, SettlementStatus } from "@shared/schema";
 import { hashPassword } from "./auth";
+import { PostgresDurableStore } from "./postgres-durable-store";
 
 export interface RideDispatchState {
   rideId: string;
@@ -97,6 +98,8 @@ export interface IStorage {
   }>;
   updateConfig(updates: Partial<PlatformConfig>): Promise<PlatformConfig>;
   healthCheck(): Promise<boolean>;
+  healthDetails?(): Promise<{ redis: boolean; postgres: boolean }>;
+  isRealtimeAvailable?(): boolean;
   close(): Promise<void>;
 
   postRideFinancials(ride: Ride, actorId?: string): Promise<LedgerTransaction | undefined>;
@@ -133,6 +136,8 @@ const FARE_MODEL_VERSION = 2;
 
 export class RedisStorage implements IStorage {
   private redis: Redis;
+  private readonly postgres = new PostgresDurableStore();
+  private redisAvailable = false;
 
   constructor() {
     const redisUrl = process.env.REDIS_URL;
@@ -154,19 +159,32 @@ export class RedisStorage implements IStorage {
       },
       lazyConnect: true,
     });
+    this.redis.on('ready', () => { this.redisAvailable = true; });
+    this.redis.on('error', () => { this.redisAvailable = false; });
   }
 
   async initialize(): Promise<void> {
-    await this.redis.connect();
-    console.log('Connected to Redis');
+    await this.postgres.initialize();
 
-    const seeded = await this.redis.get('rideflow:seeded');
-    if (!seeded) {
-      await this.seed();
-      await this.redis.set('rideflow:seeded', '1');
-      console.log('Seeded default data');
-    } else {
-      console.log('Redis data already exists, skipping seed');
+    try {
+      await this.redis.connect();
+      this.redisAvailable = true;
+      console.log('Connected to Redis');
+
+      const seeded = await this.redis.get('rideflow:seeded');
+      if (!seeded) {
+        await this.seed();
+        await this.redis.set('rideflow:seeded', '1');
+        console.log('Seeded default data');
+      } else {
+        console.log('Redis data already exists, skipping seed');
+      }
+      await this.backupRedisToPostgres();
+    } catch (error) {
+      this.redisAvailable = false;
+      if (!this.postgres.enabled) throw error;
+      await this.seedAdminInPostgres();
+      console.warn('[Storage] Redis unavailable; serving durable API data from Postgres.', error instanceof Error ? error.message : error);
     }
   }
 
@@ -178,8 +196,78 @@ export class RedisStorage implements IStorage {
     }
   }
 
+  async healthDetails(): Promise<{ redis: boolean; postgres: boolean }> {
+    let redis = false;
+    try { redis = (await this.redis.ping()) === 'PONG'; } catch {}
+    return { redis, postgres: await this.postgres.healthCheck() };
+  }
+
+  isRealtimeAvailable(): boolean {
+    return this.redisAvailable;
+  }
+
   async close(): Promise<void> {
     if (this.redis.status !== 'end') await this.redis.quit();
+    await this.postgres.close();
+  }
+
+  private async durableGet<T>(namespace: string, key: string): Promise<T | undefined> {
+    try {
+      return await this.postgres.get<T>(namespace, key);
+    } catch (error) {
+      console.warn(`[Storage] Postgres read failed for ${namespace}/${key}`, error instanceof Error ? error.message : error);
+      return undefined;
+    }
+  }
+
+  private async durableSet(namespace: string, key: string, value: unknown): Promise<void> {
+    try {
+      await this.postgres.set(namespace, key, value as Record<string, unknown>);
+    } catch (error) {
+      console.warn(`[Storage] Postgres write failed for ${namespace}/${key}`, error instanceof Error ? error.message : error);
+    }
+  }
+
+  private async durableDelete(namespace: string, key: string): Promise<void> {
+    try {
+      await this.postgres.delete(namespace, key);
+    } catch (error) {
+      console.warn(`[Storage] Postgres delete failed for ${namespace}/${key}`, error instanceof Error ? error.message : error);
+    }
+  }
+
+  private async durableClaim(namespace: string, key: string, value: Record<string, unknown>): Promise<boolean> {
+    try { return await this.postgres.claim(namespace, key, value); } catch (error) {
+      console.warn(`[Storage] Postgres claim failed for ${namespace}/${key}`, error instanceof Error ? error.message : error);
+      return false;
+    }
+  }
+
+  private async backupRedisToPostgres(): Promise<void> {
+    if (!this.postgres.enabled) return;
+    const hashes: Array<[string, string]> = [
+      ['users', 'rideflow:users'], ['rides', 'rideflow:rides'],
+      ['events', 'rideflow:events'], ['ledger_transactions', 'rideflow:ledger:transactions'],
+      ['ledger_entries', 'rideflow:ledger:entries'], ['ledger_idempotency', 'rideflow:ledger:idempotency'],
+      ['settlements', 'rideflow:settlements'],
+    ];
+    for (const [namespace, redisKey] of hashes) {
+      const values = await this.redis.hgetall(redisKey);
+      const parsed: Record<string, Record<string, unknown>> = {};
+      for (const [key, value] of Object.entries(values)) {
+        try {
+          parsed[key] = JSON.parse(value);
+        } catch {
+          if (namespace === 'ledger_idempotency') parsed[key] = { journalId: value };
+        }
+      }
+      await this.postgres.setMany(namespace, parsed);
+    }
+    const config = await this.redis.get('rideflow:config');
+    if (config) {
+      try { await this.durableSet('config', 'platform', JSON.parse(config)); } catch { /* keep Redis config */ }
+    }
+    console.log('[Storage] Redis durable records mirrored to Postgres');
   }
 
   private async seed(): Promise<void> {
@@ -198,27 +286,61 @@ export class RedisStorage implements IStorage {
       phone: '0000000000',
       createdAt: new Date().toISOString(),
     };
+    await this.durableSet('users', adminId, admin);
     await this.redis.hset('rideflow:users', adminId, JSON.stringify(admin));
     await this.redis.hset('rideflow:usernames', 'admin', adminId);
 
   }
 
+  private async seedAdminInPostgres(): Promise<void> {
+    const admins = (await this.postgres.list<User>('users')).filter(user => user.role === 'admin');
+    if (admins.length || !process.env.INITIAL_ADMIN_PASSWORD?.trim()) return;
+    const admin: User = {
+      id: randomUUID(),
+      username: 'admin',
+      password: await hashPassword(process.env.INITIAL_ADMIN_PASSWORD.trim()),
+      role: 'admin',
+      fullName: 'Platform Admin',
+      phone: '0000000000',
+      createdAt: new Date().toISOString(),
+    };
+    await this.durableSet('users', admin.id, admin);
+    console.log('[Storage] Seeded initial admin in Postgres');
+  }
+
   async getUser(id: string): Promise<User | undefined> {
-    const data = await this.redis.hget('rideflow:users', id);
-    return data ? JSON.parse(data) : undefined;
+    if (this.postgres.enabled) {
+      const durable = await this.durableGet<User>('users', id);
+      if (durable) return durable;
+    }
+    try {
+      const data = await this.redis.hget('rideflow:users', id);
+      if (data) return JSON.parse(data);
+    } catch {}
+    return this.durableGet<User>('users', id);
   }
 
   async getUserByUsername(username: string): Promise<User | undefined> {
-    const userId = await this.redis.hget('rideflow:usernames', username);
-    if (!userId) return undefined;
-    return this.getUser(userId);
+    if (this.postgres.enabled) {
+      const users = await this.postgres.list<User>('users');
+      const durable = users.find(user => user.username === username);
+      if (durable) return durable;
+    }
+    try {
+      const userId = await this.redis.hget('rideflow:usernames', username);
+      if (userId) return this.getUser(userId);
+    } catch {}
+    return undefined;
   }
 
   async createUser(user: Omit<User, 'id' | 'createdAt'>): Promise<User> {
     const id = randomUUID();
     const newUser: User = { ...user, id, createdAt: new Date().toISOString() };
-    await this.redis.hset('rideflow:users', id, JSON.stringify(newUser));
-    await this.redis.hset('rideflow:usernames', newUser.username, id);
+    await this.durableSet('users', id, newUser);
+    try {
+      await this.redis.hset('rideflow:users', id, JSON.stringify(newUser));
+      await this.redis.hset('rideflow:usernames', newUser.username, id);
+    } catch {}
     return newUser;
   }
 
@@ -226,19 +348,25 @@ export class RedisStorage implements IStorage {
     const user = await this.getUser(id);
     if (!user) return undefined;
     const updated = { ...user, ...updates };
-    await this.redis.hset('rideflow:users', id, JSON.stringify(updated));
-    if (updates.username && updates.username !== user.username) {
-      await this.redis.hdel('rideflow:usernames', user.username);
-      await this.redis.hset('rideflow:usernames', updates.username, id);
-    }
+    await this.durableSet('users', id, updated);
+    try {
+      await this.redis.hset('rideflow:users', id, JSON.stringify(updated));
+      if (updates.username && updates.username !== user.username) {
+        await this.redis.hdel('rideflow:usernames', user.username);
+        await this.redis.hset('rideflow:usernames', updates.username, id);
+      }
+    } catch {}
     return updated;
   }
 
   async deleteUser(id: string): Promise<boolean> {
     const user = await this.getUser(id);
     if (!user) return false;
-    await this.redis.hdel('rideflow:users', id);
-    await this.redis.hdel('rideflow:usernames', user.username);
+    await this.durableDelete('users', id);
+    try {
+      await this.redis.hdel('rideflow:users', id);
+      await this.redis.hdel('rideflow:usernames', user.username);
+    } catch {}
     return true;
   }
 
@@ -248,8 +376,15 @@ export class RedisStorage implements IStorage {
   }
 
   async getAllUsers(): Promise<User[]> {
-    const data = await this.redis.hvals('rideflow:users');
-    return data.map(d => JSON.parse(d));
+    if (this.postgres.enabled) {
+      const durable = await this.postgres.list<User>('users');
+      if (durable.length) return durable;
+    }
+    try {
+      const data = await this.redis.hvals('rideflow:users');
+      if (data.length) return data.map(d => JSON.parse(d));
+    } catch {}
+    return this.postgres.list<User>('users');
   }
 
   async getOnlineDrivers(): Promise<User[]> {
@@ -258,6 +393,16 @@ export class RedisStorage implements IStorage {
   }
 
   private async getConfigInternal(): Promise<PlatformConfig> {
+    if (this.postgres.enabled) {
+      const durable = await this.durableGet<PlatformConfig & { fareModelVersion?: number }>('config', 'platform');
+      if (durable) {
+        const { fareModelVersion: _fareModelVersion, ...config } = durable;
+        return { ...DEFAULT_CONFIG, ...config };
+      }
+    }
+    if (!this.redisAvailable) {
+      return (await this.durableGet<PlatformConfig>('config', 'platform')) || { ...DEFAULT_CONFIG };
+    }
     const data = await this.redis.get('rideflow:config');
     if (!data) return { ...DEFAULT_CONFIG };
 
@@ -343,20 +488,29 @@ export class RedisStorage implements IStorage {
       duration: Math.round(distance * (3 / 1.609344)),
       fare,
     };
-    await this.redis.hset('rideflow:rides', id, JSON.stringify(newRide));
+    await this.durableSet('rides', id, newRide);
+    try { await this.redis.hset('rideflow:rides', id, JSON.stringify(newRide)); } catch {}
     return newRide;
   }
 
   async getRide(id: string): Promise<Ride | undefined> {
-    const data = await this.redis.hget('rideflow:rides', id);
-    return data ? JSON.parse(data) : undefined;
+    if (this.postgres.enabled) {
+      const durable = await this.durableGet<Ride>('rides', id);
+      if (durable) return durable;
+    }
+    try {
+      const data = await this.redis.hget('rideflow:rides', id);
+      if (data) return JSON.parse(data);
+    } catch {}
+    return this.durableGet<Ride>('rides', id);
   }
 
   async updateRide(id: string, updates: Partial<Ride>): Promise<Ride | undefined> {
     const ride = await this.getRide(id);
     if (!ride) return undefined;
     const updated = { ...ride, ...updates };
-    await this.redis.hset('rideflow:rides', id, JSON.stringify(updated));
+    await this.durableSet('rides', id, updated);
+    try { await this.redis.hset('rideflow:rides', id, JSON.stringify(updated)); } catch {}
     return updated;
   }
 
@@ -374,9 +528,11 @@ export class RedisStorage implements IStorage {
     if (debits <= 0 || debits !== credits) {
       throw new Error('Ledger transaction is not balanced');
     }
-    await this.redis.hset('rideflow:ledger:transactions', transaction.id, JSON.stringify(transaction));
+    await this.durableSet('ledger_transactions', transaction.id, transaction);
+    try { await this.redis.hset('rideflow:ledger:transactions', transaction.id, JSON.stringify(transaction)); } catch {}
     for (const entry of transaction.entries) {
-      await this.redis.hset('rideflow:ledger:entries', entry.id, JSON.stringify(entry));
+      await this.durableSet('ledger_entries', entry.id, entry);
+      try { await this.redis.hset('rideflow:ledger:entries', entry.id, JSON.stringify(entry)); } catch {}
     }
   }
 
@@ -386,10 +542,18 @@ export class RedisStorage implements IStorage {
     }
 
     const idempotencyKey = `ride:${ride.id}:earnings`;
-    const existingId = await this.redis.hget('rideflow:ledger:idempotency', idempotencyKey);
+    let existingId: string | null = null;
+    try { existingId = await this.redis.hget('rideflow:ledger:idempotency', idempotencyKey); } catch {}
+    if (!existingId) {
+      const durableId = await this.durableGet<{ journalId?: string }>('ledger_idempotency', idempotencyKey);
+      existingId = durableId?.journalId || null;
+    }
     if (existingId) {
-      const existing = await this.redis.hget('rideflow:ledger:transactions', existingId);
-      return existing ? JSON.parse(existing) as LedgerTransaction : undefined;
+      try {
+        const existing = await this.redis.hget('rideflow:ledger:transactions', existingId);
+        if (existing) return JSON.parse(existing) as LedgerTransaction;
+      } catch {}
+      return this.durableGet<LedgerTransaction>('ledger_transactions', existingId);
     }
 
     const grossMinor = RedisStorage.moneyToMinor(ride.fare.totalFare);
@@ -420,24 +584,42 @@ export class RedisStorage implements IStorage {
       metadata: { grossMinor, driverEarningsMinor: driverMinor, platformCommissionMinor: commissionMinor },
     };
 
-    const claimed = await this.redis.hsetnx('rideflow:ledger:idempotency', idempotencyKey, journalId);
+    let claimed = 0;
+    try { claimed = await this.redis.hsetnx('rideflow:ledger:idempotency', idempotencyKey, journalId); } catch {}
+    if (!claimed) {
+      claimed = await this.durableClaim('ledger_idempotency', idempotencyKey, { journalId }) ? 1 : 0;
+    }
     if (claimed !== 1) {
-      const concurrentId = await this.redis.hget('rideflow:ledger:idempotency', idempotencyKey);
-      const concurrent = concurrentId ? await this.redis.hget('rideflow:ledger:transactions', concurrentId) : null;
-      return concurrent ? JSON.parse(concurrent) as LedgerTransaction : undefined;
+      let concurrentId: string | null = null;
+      try { concurrentId = await this.redis.hget('rideflow:ledger:idempotency', idempotencyKey); } catch {}
+      const durableConcurrent = await this.durableGet<{ journalId?: string }>('ledger_idempotency', idempotencyKey);
+      concurrentId = concurrentId || durableConcurrent?.journalId || null;
+      if (!concurrentId) return undefined;
+      try {
+        const concurrent = await this.redis.hget('rideflow:ledger:transactions', concurrentId);
+        if (concurrent) return JSON.parse(concurrent) as LedgerTransaction;
+      } catch {}
+      return this.durableGet<LedgerTransaction>('ledger_transactions', concurrentId);
     }
     try {
       await this.saveLedgerTransaction(transaction);
       return transaction;
     } catch (error) {
-      await this.redis.hdel('rideflow:ledger:idempotency', idempotencyKey);
+      try { await this.redis.hdel('rideflow:ledger:idempotency', idempotencyKey); } catch {}
+      await this.durableDelete('ledger_idempotency', idempotencyKey);
       throw error;
     }
   }
 
   async getLedgerTransactions(filters: { driverId?: string; rideId?: string } = {}): Promise<LedgerTransaction[]> {
-    const transactions = (await this.redis.hvals('rideflow:ledger:transactions'))
-      .map(value => JSON.parse(value) as LedgerTransaction)
+    let values: LedgerTransaction[] = [];
+    if (this.postgres.enabled) values = await this.postgres.list<LedgerTransaction>('ledger_transactions');
+    if (!values.length) {
+      try {
+        values = (await this.redis.hvals('rideflow:ledger:transactions')).map(value => JSON.parse(value) as LedgerTransaction);
+      } catch {}
+    }
+    const transactions = values
       .filter(transaction => !filters.driverId || transaction.driverId === filters.driverId)
       .filter(transaction => !filters.rideId || transaction.rideId === filters.rideId)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -486,22 +668,34 @@ export class RedisStorage implements IStorage {
     const settlement: DriverSettlement = {
       id: randomUUID(), driverId, amountMinor, currency: 'LSL', status: 'REQUESTED', requestedAt: new Date().toISOString(),
     };
-    await this.redis.hset('rideflow:settlements', settlement.id, JSON.stringify(settlement));
+    await this.durableSet('settlements', settlement.id, settlement);
+    try { await this.redis.hset('rideflow:settlements', settlement.id, JSON.stringify(settlement)); } catch {}
     return settlement;
   }
 
   async getSettlements(filters: { driverId?: string; status?: SettlementStatus } = {}): Promise<DriverSettlement[]> {
-    return (await this.redis.hvals('rideflow:settlements'))
-      .map(value => JSON.parse(value) as DriverSettlement)
+    let values: DriverSettlement[] = [];
+    if (this.postgres.enabled) values = await this.postgres.list<DriverSettlement>('settlements');
+    if (!values.length) {
+      try { values = (await this.redis.hvals('rideflow:settlements')).map(value => JSON.parse(value) as DriverSettlement); } catch {}
+    }
+    return values
       .filter(settlement => !filters.driverId || settlement.driverId === filters.driverId)
       .filter(settlement => !filters.status || settlement.status === filters.status)
       .sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
   }
 
   async updateSettlement(id: string, updates: Partial<DriverSettlement>, actorId?: string): Promise<DriverSettlement | undefined> {
-    const raw = await this.redis.hget('rideflow:settlements', id);
-    if (!raw) return undefined;
-    const settlement = JSON.parse(raw) as DriverSettlement;
+    let persisted: DriverSettlement | undefined;
+    if (this.postgres.enabled) persisted = await this.durableGet<DriverSettlement>('settlements', id);
+    if (!persisted) {
+      try {
+        const raw = await this.redis.hget('rideflow:settlements', id);
+        persisted = raw ? JSON.parse(raw) as DriverSettlement : undefined;
+      } catch {}
+    }
+    if (!persisted) return undefined;
+    const settlement = persisted;
     const nextStatus = updates.status;
     const now = new Date().toISOString();
     if (nextStatus && nextStatus !== settlement.status) {
@@ -531,7 +725,8 @@ export class RedisStorage implements IStorage {
       paidAt: nextStatus === 'PAID' ? now : settlement.paidAt,
       rejectedAt: nextStatus === 'REJECTED' ? now : settlement.rejectedAt,
     };
-    await this.redis.hset('rideflow:settlements', id, JSON.stringify(updated));
+    await this.durableSet('settlements', id, updated);
+    try { await this.redis.hset('rideflow:settlements', id, JSON.stringify(updated)); } catch {}
     return updated;
   }
 
@@ -570,9 +765,12 @@ export class RedisStorage implements IStorage {
   }
 
   async getAllRides(): Promise<Ride[]> {
-    const data = await this.redis.hvals('rideflow:rides');
-    return data
-      .map(d => JSON.parse(d) as Ride)
+    let values: Ride[] = [];
+    if (this.postgres.enabled) values = await this.postgres.list<Ride>('rides');
+    if (!values.length) {
+      try { values = (await this.redis.hvals('rideflow:rides')).map(d => JSON.parse(d) as Ride); } catch {}
+    }
+    return values
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 
@@ -1305,30 +1503,41 @@ export class RedisStorage implements IStorage {
   async createEvent(event: Omit<WebhookEvent, 'id' | 'createdAt'>): Promise<WebhookEvent> {
     const id = randomUUID();
     const newEvent: WebhookEvent = { ...event, id, createdAt: new Date().toISOString() };
-    await this.redis.hset('rideflow:events', id, JSON.stringify(newEvent));
+    await this.durableSet('events', id, newEvent);
+    try { await this.redis.hset('rideflow:events', id, JSON.stringify(newEvent)); } catch {}
     return newEvent;
   }
 
   async getEventsByUser(userId: string): Promise<WebhookEvent[]> {
-    const data = await this.redis.hvals('rideflow:events');
-    return data
-      .map(d => JSON.parse(d) as WebhookEvent)
+    let values: WebhookEvent[] = [];
+    if (this.postgres.enabled) values = await this.postgres.list<WebhookEvent>('events');
+    if (!values.length) {
+      try { values = (await this.redis.hvals('rideflow:events')).map(d => JSON.parse(d) as WebhookEvent); } catch {}
+    }
+    return values
       .filter(e => e.userId === userId)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .slice(0, 50);
   }
 
   async markEventRead(eventId: string): Promise<void> {
-    const data = await this.redis.hget('rideflow:events', eventId);
-    if (data) {
-      const event = JSON.parse(data) as WebhookEvent;
+    let event: WebhookEvent | undefined;
+    try {
+      const data = await this.redis.hget('rideflow:events', eventId);
+      if (data) event = JSON.parse(data) as WebhookEvent;
+    } catch {}
+    if (!event) event = await this.durableGet<WebhookEvent>('events', eventId);
+    if (event) {
       event.read = true;
-      await this.redis.hset('rideflow:events', eventId, JSON.stringify(event));
+      await this.durableSet('events', eventId, event);
+      try { await this.redis.hset('rideflow:events', eventId, JSON.stringify(event)); } catch {}
     }
   }
 
   async getConfig(): Promise<PlatformConfig> {
-    return this.getConfigInternal();
+    try { return await this.getConfigInternal(); } catch {
+      return (await this.durableGet<PlatformConfig>('config', 'platform')) || { ...DEFAULT_CONFIG };
+    }
   }
 
   async updateConfig(updates: Partial<PlatformConfig>): Promise<PlatformConfig> {
@@ -1369,10 +1578,9 @@ export class RedisStorage implements IStorage {
       throw new Error('Maximum dispatch radius cannot be smaller than the initial radius');
     }
 
-    await this.redis.set('rideflow:config', JSON.stringify({
-      ...updated,
-      fareModelVersion: FARE_MODEL_VERSION,
-    }));
+    const persisted = { ...updated, fareModelVersion: FARE_MODEL_VERSION };
+    await this.durableSet('config', 'platform', persisted);
+    try { await this.redis.set('rideflow:config', JSON.stringify(persisted)); } catch {}
     return updated;
   }
 }

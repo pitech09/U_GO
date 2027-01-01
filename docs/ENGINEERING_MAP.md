@@ -61,7 +61,8 @@ Copy `.env.example` to `.env` for local work. The most important settings are:
 - `REDIS_URL`: managed Redis address for production.
 - `SESSION_SECRET`: secret used to sign access tokens; required in production.
 - `INITIAL_ADMIN_PASSWORD`: one-time admin seed password for a new production store.
-- `DATABASE_URL`: optional PostgreSQL connection; adding it alone does not move ride persistence to PostgreSQL.
+- `DATABASE_URL`: PostgreSQL durable store for users, rides, events, finance records, settlements, and config. Redis remains the realtime/dispatch store.
+- `PGPOOL_MAX`: optional PostgreSQL connection-pool size, default `10`.
 - payment provider settings: only configure with approved provider credentials and callback URLs.
 
 Keep real `.env` files out of Git. Use a secret manager in production.
